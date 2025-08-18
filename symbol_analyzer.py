@@ -9,6 +9,7 @@ import re
 import subprocess
 import argparse
 import os
+import struct
 from collections import namedtuple
 from typing import List, Dict, Optional
 
@@ -20,6 +21,7 @@ class SymbolAnalyzer:
         self.binary_path = binary_path
         self.symbols = []
         self.base_address = None
+        self.page_size = os.sysconf(os.sysconf_names['SC_PAGESIZE'])
         
     def parse_nm_output(self, nm_output: str) -> List[Symbol]:
         """Parse nm -S --size-sort output"""
@@ -162,6 +164,47 @@ class SymbolAnalyzer:
                 
         return matching_symbols
     
+    def get_symbol_resident_pages(self, symbol_start_addr: int, symbol_size: int, pid: int) -> tuple:
+        """Get the number of resident pages for a symbol and sample some page info"""
+        pagemap_path = f'/proc/{pid}/pagemap' if pid != 0 else '/proc/self/pagemap'
+        
+        try:
+            with open(pagemap_path, 'rb') as f:
+                resident_pages = 0
+                total_pages = (symbol_size + self.page_size - 1) // self.page_size
+                sample_pfns = []  # Store some sample physical frame numbers
+                
+                # Check each page in the symbol's memory range
+                for page_offset in range(0, symbol_size, self.page_size):
+                    vaddr = symbol_start_addr + page_offset
+                    pagemap_offset = (vaddr // self.page_size) * 8
+                    
+                    try:
+                        f.seek(pagemap_offset)
+                        entry_data = f.read(8)
+                        if len(entry_data) == 8:
+                            entry = struct.unpack('<Q', entry_data)[0]
+                            
+                            # Check if page is present (bit 63)
+                            if entry & (1 << 63):
+                                resident_pages += 1
+                                # Extract PFN (bits 0-54) for first few pages as samples
+                                if len(sample_pfns) < 3:
+                                    pfn = entry & ((1 << 55) - 1)
+                                    sample_pfns.append(pfn)
+                    except (OSError, IOError):
+                        # Skip pages we can't read
+                        continue
+                        
+                resident_kb = (resident_pages * self.page_size) // 1024
+                return resident_pages, total_pages, resident_kb, sample_pfns
+                
+        except (OSError, PermissionError):
+            # Can't access pagemap, return unknown
+            return 0, 0, 0, []
+        
+        return 0, 0, 0, []
+    
     def parse_smaps_output(self, smaps_output: str) -> List[MemRegion]:
         """Parse /proc/pid/smaps output"""
         regions = []
@@ -254,10 +297,25 @@ class SymbolAnalyzer:
                         for symbol in large_symbols:
                             symbol_mem_addr = self.base_address + symbol.address
                             symbol_size_kb = symbol.size // 1024
+                            
+                            # Get physical page usage for this symbol
+                            resident_pages, total_pages, resident_kb, sample_pfns = \
+                                self.get_symbol_resident_pages(symbol_mem_addr, symbol.size, pid)
+                            
                             print(f"    - {symbol.name}")
                             print(f"      Address: 0x{symbol_mem_addr:016x}")
                             print(f"      Size: {symbol_size_kb} KB ({symbol.size} bytes)")
                             print(f"      Type: {symbol.type}")
+                            
+                            if total_pages > 0:
+                                resident_percent = (resident_pages * 100.0) / total_pages
+                                print(f"      Physical: {resident_kb} KB ({resident_pages}/{total_pages} pages, {resident_percent:.1f}%)")
+                                if sample_pfns:
+                                    pfn_str = ', '.join([f"0x{pfn:x}" for pfn in sample_pfns[:3]])
+                                    print(f"      Sample PFNs: {pfn_str}")
+                            else:
+                                print(f"      Physical: (cannot determine - insufficient permissions)")
+                            
                             total_symbol_size += symbol_size_kb
                             
                         # Also count small symbols for total but don't display them
