@@ -41,18 +41,19 @@ echo "Binary base address: 0x$BASE_ADDR ($BASE_ADDR_DEC)"
 echo
 
 # Get largest symbols from binary
-echo "Largest symbols in binary:"
-echo "=========================="
+echo "Largest symbols in binary (>=100KB):"
+echo "====================================="
 nm -S --size-sort -C "$BINARY" 2>/dev/null | tail -20 | while read addr size type name; do
-    if [ ! -z "$size" ] && [ "$size" != "0000000000000000" ]; then
-        size_dec=$((0x$size))
-        size_kb=$((size_dec / 1024))
-        addr_dec=$((0x$addr))
-        mem_addr=$((BASE_ADDR_DEC + addr_dec))
-        if [ $size_kb -gt 0 ]; then
-            printf "%-50s %8d KB  0x%016x\n" "$name" "$size_kb" "$mem_addr"
+            if [ ! -z "$size" ] && [ "$size" != "0000000000000000" ]; then
+            size_dec=$((0x$size))
+            size_kb=$((size_dec / 1024))
+            addr_dec=$((0x$addr))
+            mem_addr=$((BASE_ADDR_DEC + addr_dec))
+            # Only show symbols >= 100 KB
+            if [ $size_kb -ge 100 ]; then
+                printf "%-50s %8d KB  0x%016x\n" "$name" "$size_kb" "$mem_addr"
+            fi
         fi
-    fi
 done
 echo
 
@@ -134,7 +135,8 @@ awk '
             # Check if symbol overlaps with region
             if [ $symbol_mem_start -lt $end_dec ] && [ $symbol_mem_end -gt $start_dec ]; then
                 size_kb=$((size_dec / 1024))
-                if [ $size_kb -gt 0 ]; then
+                # Only show symbols >= 100 KB
+                if [ $size_kb -ge 100 ]; then
                     printf "    %-40s %8d KB  0x%016x\n" "$symbol_name" "$size_kb" "$symbol_mem_start"
                     symbols_found=1
                 fi
@@ -143,6 +145,6 @@ awk '
     done
     
     if [ $symbols_found -eq 0 ]; then
-        echo "    (No large symbols found in this region)"
+        echo "    (No symbols >=100KB found in this region)"
     fi
 done

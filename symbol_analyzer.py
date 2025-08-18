@@ -8,6 +8,7 @@ import sys
 import re
 import subprocess
 import argparse
+import os
 from collections import namedtuple
 from typing import List, Dict, Optional
 
@@ -45,29 +46,100 @@ class SymbolAnalyzer:
     def load_symbols(self) -> bool:
         """Load symbols from binary using nm"""
         try:
+            # First check if file exists
+            if not os.path.exists(self.binary_path):
+                print(f"Error: Binary {self.binary_path} not found")
+                return False
+                
             result = subprocess.run(
                 ['nm', '-S', '--size-sort', '-C', self.binary_path],
-                capture_output=True, text=True, check=True
+                capture_output=True, text=True
             )
+            
+            if result.returncode != 0:
+                print(f"nm command failed with return code {result.returncode}")
+                print(f"stderr: {result.stderr}")
+                print(f"stdout: {result.stdout}")
+                
+                # Try without -C flag (demangling) in case that's the issue
+                print("Trying without C++ demangling...")
+                result = subprocess.run(
+                    ['nm', '-S', '--size-sort', self.binary_path],
+                    capture_output=True, text=True
+                )
+                
+                if result.returncode != 0:
+                    print(f"nm still failed. Binary might be stripped or corrupted.")
+                    return False
+            
             self.symbols = self.parse_nm_output(result.stdout)
             print(f"Loaded {len(self.symbols)} symbols from {self.binary_path}")
+            
+            if len(self.symbols) == 0:
+                print("Warning: No symbols found. Binary might be stripped.")
+                return False
+                
             return True
-        except (subprocess.CalledProcessError, FileNotFoundError) as e:
-            print(f"Error loading symbols: {e}")
+        except FileNotFoundError as e:
+            print(f"nm command not found: {e}")
+            return False
+        except Exception as e:
+            print(f"Unexpected error loading symbols: {e}")
             return False
     
     def get_base_address_from_maps(self, pid: int) -> Optional[int]:
         """Get the base address where the binary is loaded in memory"""
         try:
+            import os
+            binary_name = os.path.basename(self.binary_path)
+            
             with open(f'/proc/{pid}/maps', 'r') as f:
-                for line in f:
-                    if self.binary_path in line or line.strip().endswith('(deleted)'):
-                        # Parse the memory map line
+                maps_content = f.read()
+                
+            # Print maps for debugging
+            print(f"Searching for binary '{binary_name}' or path '{self.binary_path}' in memory maps...")
+            
+            for line in maps_content.split('\n'):
+                if not line.strip():
+                    continue
+                    
+                # Check for exact path match first
+                if self.binary_path in line and 'r-xp' in line:
+                    parts = line.split()
+                    if len(parts) >= 6:
+                        addr_range = parts[0]
+                        start_addr = int(addr_range.split('-')[0], 16)
+                        print(f"Found exact path match at 0x{start_addr:016x}")
+                        return start_addr
+                
+                # Check for binary name match
+                if binary_name in line and 'r-xp' in line:
+                    parts = line.split()
+                    if len(parts) >= 6:
+                        addr_range = parts[0]
+                        start_addr = int(addr_range.split('-')[0], 16)
+                        print(f"Found binary name match at 0x{start_addr:016x}")
+                        return start_addr
+                        
+                # Check for main executable (first r-xp region, often the main binary)
+                if 'r-xp' in line and len(line.split()) >= 6:
+                    # Skip library mappings that are clearly not main executable
+                    if '/lib' not in line and '/usr/lib' not in line:
                         parts = line.split()
-                        if len(parts) >= 6 and 'r-xp' in parts[1]:  # Executable section
-                            addr_range = parts[0]
-                            start_addr = int(addr_range.split('-')[0], 16)
+                        addr_range = parts[0]
+                        start_addr = int(addr_range.split('-')[0], 16)
+                        # Main executable usually starts at lower addresses
+                        if start_addr < 0x10000000:  # Below 256MB
+                            print(f"Using first executable region as base: 0x{start_addr:016x}")
+                            print(f"  Region: {line.strip()}")
                             return start_addr
+                            
+            # Show available maps for debugging
+            print("Available memory regions:")
+            for line in maps_content.split('\n')[:10]:  # Show first 10 lines
+                if line.strip():
+                    print(f"  {line}")
+                    
             return None
         except FileNotFoundError:
             print(f"Cannot access /proc/{pid}/maps")
@@ -158,7 +230,7 @@ class SymbolAnalyzer:
         print(f"\nMemory regions with significant RSS and their symbols:")
         print("=" * 80)
         
-        total_identified_rss = 0
+        total_identified_size = 0
         
         for region in regions:
             if region.rss > 1024:  # Only show regions > 1MB RSS
@@ -173,39 +245,65 @@ class SymbolAnalyzer:
                 symbols = self.find_symbols_in_region(region.start, region.end)
                 
                 if symbols:
-                    print(f"  Symbols in this region:")
-                    region_symbol_rss = 0
-                    for symbol in symbols:
-                        symbol_mem_addr = self.base_address + symbol.address
-                        symbol_size_kb = symbol.size // 1024
-                        print(f"    - {symbol.name}")
-                        print(f"      Address: 0x{symbol_mem_addr:016x}")
-                        print(f"      Size: {symbol_size_kb} KB ({symbol.size} bytes)")
-                        print(f"      Type: {symbol.type}")
-                        region_symbol_rss += symbol_size_kb
-                        
-                    print(f"  Total symbol size: {region_symbol_rss} KB")
-                    total_identified_rss += region_symbol_rss
+                    # Filter symbols to only show those >= 100 KB
+                    large_symbols = [s for s in symbols if s.size >= 100 * 1024]
                     
-                    if region_symbol_rss > region.rss * 0.8:
-                        print(f"  ✓ Symbols account for most RSS in this region")
+                    if large_symbols:
+                        print(f"  Large symbols (>=100KB) in this region:")
+                        total_symbol_size = 0
+                        for symbol in large_symbols:
+                            symbol_mem_addr = self.base_address + symbol.address
+                            symbol_size_kb = symbol.size // 1024
+                            print(f"    - {symbol.name}")
+                            print(f"      Address: 0x{symbol_mem_addr:016x}")
+                            print(f"      Size: {symbol_size_kb} KB ({symbol.size} bytes)")
+                            print(f"      Type: {symbol.type}")
+                            total_symbol_size += symbol_size_kb
+                            
+                        # Also count small symbols for total but don't display them
+                        small_symbols_size = sum((s.size // 1024) for s in symbols if s.size < 100 * 1024)
+                        total_symbol_size += small_symbols_size
+                        
+                        if small_symbols_size > 0:
+                            print(f"    + {len(symbols) - len(large_symbols)} smaller symbols: {small_symbols_size} KB")
                     else:
-                        print(f"  ⚠ Symbols only account for {region_symbol_rss/region.rss*100:.1f}% of RSS")
+                        # No large symbols, but still count total
+                        total_symbol_size = sum((s.size // 1024) for s in symbols)
+                        print(f"  No large symbols (>=100KB) in this region")
+                        print(f"  {len(symbols)} smaller symbols total: {total_symbol_size} KB")
+                        
+                    print(f"  Total symbol virtual size: {total_symbol_size} KB")
+                    total_identified_size += total_symbol_size
+                    
+                    if total_symbol_size > region.rss * 0.8:
+                        print(f"  ✓ Symbols virtual size covers most of the region RSS")
+                    else:
+                        print(f"  ⚠ Symbols virtual size ({total_symbol_size} KB) vs region RSS ({region.rss} KB)")
                 else:
                     print(f"  No symbols found in this region")
                     
         print(f"\n" + "=" * 80)
-        print(f"Total RSS explained by symbols: {total_identified_rss} KB")
+        print(f"Total virtual size of identified symbols: {total_identified_size} KB")
         
-        # Show largest symbols overall
-        print(f"\nLargest symbols in the binary:")
+        # Show largest symbols overall (>=100KB only)
+        print(f"\nLargest symbols in the binary (>=100KB):")
         print("-" * 60)
-        sorted_symbols = sorted(self.symbols, key=lambda s: s.size, reverse=True)[:20]
-        for symbol in sorted_symbols:
-            size_kb = symbol.size // 1024
-            if size_kb > 0:  # Only show symbols > 1KB
+        large_symbols = [s for s in self.symbols if s.size >= 100 * 1024]
+        sorted_symbols = sorted(large_symbols, key=lambda s: s.size, reverse=True)[:20]
+        
+        if sorted_symbols:
+            for symbol in sorted_symbols:
+                size_kb = symbol.size // 1024
                 symbol_mem_addr = self.base_address + symbol.address
                 print(f"  {symbol.name[:50]:<50} {size_kb:>8} KB  0x{symbol_mem_addr:016x}")
+        else:
+            print("  No symbols >= 100KB found")
+            
+        # Show summary of smaller symbols
+        small_symbols = [s for s in self.symbols if s.size < 100 * 1024]
+        if small_symbols:
+            total_small_size = sum(s.size for s in small_symbols) // 1024
+            print(f"\nSummary: {len(small_symbols)} symbols < 100KB totaling {total_small_size} KB")
 
 def main():
     parser = argparse.ArgumentParser(description='Analyze memory usage with symbol information')
