@@ -243,15 +243,24 @@ class SymbolAnalyzer:
 
 def main():
     """Main entry point"""
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <binary_path> <pid>")
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} <pid>")
+        print("Example: ./symbol_analyzer.py 1234")
         sys.exit(1)
     
-    binary_path = sys.argv[1]
     try:
-        pid = int(sys.argv[2])
+        pid = int(sys.argv[1])
     except ValueError:
-        print(f"Error: Invalid PID '{sys.argv[2]}'")
+        print(f"Error: Invalid PID '{sys.argv[1]}'")
+        sys.exit(1)
+    
+    # Get binary path from /proc/pid/exe
+    try:
+        binary_path = os.readlink(f'/proc/{pid}/exe')
+        print(f"Analyzing process {pid}: {binary_path}")
+    except OSError as e:
+        print(f"Error: Cannot access /proc/{pid}/exe: {e}")
+        print("Make sure the process exists and you have sufficient permissions")
         sys.exit(1)
     
     analyzer = SymbolAnalyzer(binary_path)
